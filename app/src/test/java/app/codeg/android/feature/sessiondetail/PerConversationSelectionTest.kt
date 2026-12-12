@@ -8,6 +8,7 @@ import app.codeg.android.core.model.FolderDetail
 import app.codeg.android.core.network.CodegClient
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.mock.MockEngine
+import io.ktor.client.engine.mock.MockEngineConfig
 import io.ktor.client.engine.mock.respond
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
@@ -17,8 +18,12 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -43,26 +48,30 @@ class PerConversationSelectionTest {
     private val catalog = """{"config_options":[{"id":"model","name":"Model","kind":{"type":"select","current_value":"opus",
         "options":[{"value":"opus","name":"Opus"},{"value":"haiku","name":"Haiku"}]}}]}"""
 
-    private fun client(acceptModel: Boolean = true, releaseSetter: CompletableDeferred<Unit>? = null): CodegClient {
+    private fun TestScope.client(acceptModel: Boolean = true, releaseSetter: CompletableDeferred<Unit>? = null): CodegClient {
         var model = "opus"
-        val engine = MockEngine { req ->
-            val route = req.url.encodedPath.removePrefix("/api/")
-            val request = (req.body as io.ktor.http.content.TextContent).text
-            sent += route to request
-            val body = when (route) {
-                "acp_describe_agent_options" -> catalog
-                "acp_connect" -> "\"conn-1\""
-                "acp_set_config_option" -> {
-                    releaseSetter?.await()
-                    if (acceptModel) model = if (request.contains("\"valueId\":\"haiku\"")) "haiku" else "opus"
-                    "null"
+        val config = MockEngineConfig().apply {
+            // Use the same virtual clock as the controller's snapshot timeout.
+            dispatcher = StandardTestDispatcher(testScheduler)
+            addHandler { req ->
+                val route = req.url.encodedPath.removePrefix("/api/")
+                val request = (req.body as io.ktor.http.content.TextContent).text
+                sent += route to request
+                val body = when (route) {
+                    "acp_describe_agent_options" -> catalog
+                    "acp_connect" -> "\"conn-1\""
+                    "acp_set_config_option" -> {
+                        releaseSetter?.await()
+                        if (acceptModel) model = Json.parseToJsonElement(request).jsonObject.getValue("valueId").jsonPrimitive.content
+                        "null"
+                    }
+                    "acp_get_session_snapshot" -> catalog.replace("\"current_value\":\"opus\"", "\"current_value\":\"$model\"")
+                    else -> "null"
                 }
-                "acp_get_session_snapshot" -> catalog.replace("\"current_value\":\"opus\"", "\"current_value\":\"$model\"")
-                else -> "null"
+                respond(ByteReadChannel(body), HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "application/json"))
             }
-            respond(ByteReadChannel(body), HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "application/json"))
         }
-        return CodegClient("https://example.test", "tok", HttpClient(engine))
+        return CodegClient("https://example.test", "tok", HttpClient(MockEngine(config)))
     }
 
     private fun TestScope.store() = SelectorPrefsStore(
